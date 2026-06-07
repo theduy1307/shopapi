@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/packages.lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Restore
+        run: dotnet restore --use-lock-file
+
+      - name: Build
+        run: dotnet build --configuration Release --no-restore
+
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore
+        run: dotnet restore --use-lock-file
+
+      - name: Run tests and collect coverage
+        run: |
+          dotnet test --configuration Release /p:CollectCoverage=true /p:CoverletOutputFormat=opencover --no-build
+
+      - name: Install ReportGenerator
+        run: dotnet tool install --global dotnet-reportgenerator-globaltool --version 5.1.23
+
+      - name: Produce coverage summary and enforce threshold
+        env:
+          PATH: ${{ env.PATH }}:/home/runner/.dotnet/tools
+        run: |
+          set -e
+          REPORT=$(reportgenerator -reports:"**/coverage.opencover.xml" -reporttypes:TextSummary -targetdir:coverage-report 2>&1 || true)
+          echo "$REPORT"
+          COVERAGE=$(echo "$REPORT" | grep -Eo '[0-9]+(\.[0-9]+)?%' | head -n1 | tr -d '%') || true
+          if [ -z "$COVERAGE" ]; then
+            echo "Could not determine coverage percentage";
+            exit 1;
+          fi
+          echo "Coverage: $COVERAGE%"
+          awk -v cov="$COVERAGE" 'BEGIN{ if (cov+0 < 70) { print "Coverage threshold not met: " cov "%"; exit 1 } }'
+
+  security:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: List vulnerable packages
+        run: |
+          dotnet list package --vulnerable --include-transitive > vulnerable.txt || true
+          echo "Vulnerability scan output:"
+          cat vulnerable.txt || true
+          if grep -i "critical" vulnerable.txt; then
+            echo "Critical vulnerability found"; exit 1;
+          fi
+
+  package:
+    needs: [test, security]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore
+        run: dotnet restore --use-lock-file
+
+      - name: Publish
+        run: dotnet publish --configuration Release --no-restore -o ./publish
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: app-package
+          path: ./publish

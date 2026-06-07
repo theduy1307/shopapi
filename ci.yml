@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_VERSION: '8.0.x'
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  BUILD_CONFIG: Release
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET ${{ env.DOTNET_VERSION }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build --configuration $BUILD_CONFIG --no-restore
+
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: |
+            **/bin/${{ env.BUILD_CONFIG }}/
+            !**/bin/${{ env.BUILD_CONFIG }}/runtimes/
+          retention-days: 1
+
+  test:
+    name: Test + Coverage
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj') }}
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Test
+        run: |
+          dotnet test \
+            --configuration $BUILD_CONFIG \
+            --no-restore \
+            --logger "trx;LogFileName=test-results.trx" \
+            --logger "console;verbosity=normal" \
+            --collect:"XPlat Code Coverage" \
+            --results-directory ./TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: ./TestResults
+          retention-days: 7
+
+      - name: Publish test summary
+        if: always()
+        uses: dorny/test-reporter@v1
+        with:
+          name: xUnit Tests
+          path: '**/test-results.trx'
+          reporter: dotnet-trx
+          fail-on-error: false
+
+      - name: Code coverage check
+        run: |
+          # Tìm file coverage.cobertura.xml
+          COVERAGE_FILE=$(find ./TestResults -name 'coverage.cobertura.xml' | head -1)
+          if [ -z "$COVERAGE_FILE" ]; then
+            echo "::warning::No coverage file found"
+            exit 0
+          fi
+
+          # Parse line-rate
+          LINE_RATE=$(grep -oP 'line-rate="\K[^"]+' "$COVERAGE_FILE" | head -1)
+          PERCENT=$(awk "BEGIN { printf \"%.1f\", $LINE_RATE * 100 }")
+          echo "Line coverage: ${PERCENT}%"
+
+          THRESHOLD=70
+          if (( $(awk "BEGIN { print ($PERCENT < $THRESHOLD) }") )); then
+            echo "::error::Coverage ${PERCENT}% < threshold ${THRESHOLD}%"
+            exit 1
+          fi
+
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Check vulnerable packages
+        run: |
+          dotnet list package --vulnerable --include-transitive 2>&1 | tee vuln.txt
+
+          # Fail nếu có Critical hoặc High
+          if grep -qE '(>\s+Critical|>\s+High)' vuln.txt; then
+            echo "::error::Critical or High severity vulnerability found"
+            cat vuln.txt
+            exit 1
+          fi
+
+      - name: Check deprecated packages (warning only)
+        run: |
+          dotnet list package --deprecated 2>&1 | tee deprecated.txt
+          if grep -q '>' deprecated.txt; then
+            echo "::warning::Deprecated packages found, please update"
+          fi
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    needs: [test, security]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore
+        run: dotnet restore
+
+      - name: Publish
+        run: dotnet publish --configuration $BUILD_CONFIG --no-restore --output ./publish
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-package
+          path: ./publish
+          retention-days: 14

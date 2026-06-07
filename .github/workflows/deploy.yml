@@ -1,0 +1,63 @@
+name: Deploy to Azure Staging
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore
+        run: dotnet restore --use-lock-file
+
+      - name: Publish app
+        run: dotnet publish --configuration Release -o ./publish
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to App Service slot
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ secrets.AZURE_WEBAPP_NAME }}
+          slot-name: staging
+          package: ./publish
+
+      - name: Smoke test /health
+        run: |
+          URL="https://${{ secrets.AZURE_WEBAPP_NAME }}-staging.azurewebsites.net/health"
+          echo "Checking $URL"
+          for i in 1 2 3 4 5; do
+            status=$(curl -s -o /dev/null -w "%{http_code}" "$URL" || echo "000")
+            echo "Attempt $i: status=$status"
+            if [ "$status" = "200" ]; then
+              echo "Health OK"; exit 0
+            fi
+            sleep 5
+          done
+          echo "Health check failed"; exit 1
+
+      - name: Notify Slack/Teams
+        if: ${{ secrets.SLACK_WEBHOOK != '' }}
+        run: |
+          PAYLOAD=$(jq -n --arg text "Deployment to staging of ${{ github.event.workflow_run.head_branch }} succeeded (${{ github.sha }})" '{text: $text}')
+          curl -s -X POST -H 'Content-type: application/json' --data "$PAYLOAD" "${{ secrets.SLACK_WEBHOOK }}" || true
